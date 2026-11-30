@@ -352,3 +352,18 @@ func TestCompareResumeTokens(t *testing.T) {
 		})
 	}
 }
+
+func TestMergedChangeStreamDecodesNestedDocumentsAsMaps(t *testing.T) {
+	// The input reads ns and fullDocument as bson.M, which its client gets
+	// from DefaultDocumentM.
+	orders := newFakeStream(resumeToken("820000000500000001"))
+	m := newTestMerge(t, nil, 10, orders)
+
+	orders.event("820000000A000000012B0204", "orders")
+	orders.poll("8200000014000000010004")
+	nextEvent(t, m)
+
+	var event bson.M
+	require.NoError(t, m.Decode(&event))
+	assert.Equal(t, bson.M{"coll": "orders"}, event["ns"])
+}

@@ -311,7 +311,13 @@ func (m *mergedChangeStream) advanceLow() bool {
 
 func (m *mergedChangeStream) Current() bson.Raw { return m.current.raw }
 
-func (m *mergedChangeStream) Decode(v any) error { return bson.Unmarshal(m.current.raw, v) }
+// Decode unmarshals Current into v with nested documents as bson.M, like the
+// input's client, which sets DefaultDocumentM, does for *mongo.ChangeStream.
+func (m *mergedChangeStream) Decode(v any) error {
+	dec := bson.NewDecoder(bson.NewDocumentReader(bytes.NewReader(m.current.raw)))
+	dec.DefaultDocumentM()
+	return dec.Decode(v)
+}
 
 // ResumeToken is the current event's token while ready events remain, as the
 // driver's is inside a batch. Past them it is low, the merged post-batch
