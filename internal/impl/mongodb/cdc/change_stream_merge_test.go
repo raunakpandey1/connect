@@ -212,21 +212,25 @@ func TestMergedChangeStreamResumeToken(t *testing.T) {
 	users := newFakeStream(resumeToken(beforeAll))
 	m := newTestMerge(t, nil, 10, orders, users)
 
+	// Both orders events wait in the merge until users moves past them, so
+	// one position update releases them as one batch.
 	orders.event("820000000A000000012B0204", "orders")
 	orders.event("8200000014000000012B0204", "orders")
+	require.Eventually(t, func() bool { return len(m.updates) == 2 }, 5*time.Second, time.Millisecond)
 	users.poll("820000001E000000010004")
-	orders.poll("820000001E000000010004")
 
-	for _, want := range []string{"820000000A000000012B0204", "8200000014000000012B0204"} {
-		require.Equal(t, want, nextEvent(t, m))
-		if m.RemainingBatchLength() > 0 {
-			// Inside a batch, like the driver: the event just read.
-			assert.Equal(t, want, resumeTokenData(m))
-		} else {
-			// Past the batch: the lowest position of the sub-streams.
-			assert.GreaterOrEqual(t, resumeTokenData(m), want)
-		}
-	}
+	// Inside the batch, like the driver: the event just read.
+	require.Equal(t, "820000000A000000012B0204", nextEvent(t, m))
+	require.Equal(t, 1, m.RemainingBatchLength())
+	assert.Equal(t, "820000000A000000012B0204", resumeTokenData(m))
+
+	// Past the batch: the lowest position of the sub-streams, here the orders
+	// event, as orders has not polled past it yet.
+	require.Equal(t, "8200000014000000012B0204", nextEvent(t, m))
+	require.Equal(t, 0, m.RemainingBatchLength())
+	assert.Equal(t, "8200000014000000012B0204", resumeTokenData(m))
+
+	orders.poll("820000001E000000010004")
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	for resumeTokenData(m) != "820000001E000000010004" {
