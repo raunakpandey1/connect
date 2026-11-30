@@ -44,7 +44,12 @@ type mergedChangeStream struct {
 	// capacity bounds the events a sub-stream buffers while another one holds
 	// the merge back. The sub-stream that holds the merge back has no event
 	// in the merge, so it never waits for a credit.
-	credits   []chan struct{}
+	credits []chan struct{}
+	// stop ends the goroutines after their current poll. cancel also
+	// interrupts the poll, which Close does only at its deadline: the driver
+	// then sends killCursors with the cancelled context, so the cursor stays
+	// on the server until it times out.
+	stop      chan struct{}
 	cancel    context.CancelFunc
 	wg        sync.WaitGroup
 	closeOnce sync.Once
@@ -157,7 +162,7 @@ func newMergedChangeStream(subs []changeStream, start bson.Raw, maxPending int) 
 	m.advanceLow()
 
 	ctx, cancel := context.WithCancel(context.Background())
-	m.cancel = cancel
+	m.stop, m.cancel = make(chan struct{}), cancel
 	for i := range subs {
 		m.wg.Add(1)
 		go m.poll(ctx, i)
@@ -169,6 +174,11 @@ func (m *mergedChangeStream) poll(ctx context.Context, i int) {
 	defer m.wg.Done()
 	s := m.subs[i]
 	for {
+		select {
+		case <-m.stop:
+			return
+		default:
+		}
 		var u streamUpdate
 		switch {
 		case s.TryNext(ctx):
@@ -180,7 +190,7 @@ func (m *mergedChangeStream) poll(ctx context.Context, i int) {
 			}
 			select {
 			case m.credits[i] <- struct{}{}:
-			case <-ctx.Done():
+			case <-m.stop:
 				return
 			}
 			u = streamUpdate{sub: i, event: raw, token: token}
@@ -191,7 +201,7 @@ func (m *mergedChangeStream) poll(ctx context.Context, i int) {
 		}
 		select {
 		case m.updates <- u:
-		case <-ctx.Done():
+		case <-m.stop:
 			return
 		}
 		if u.closed {
@@ -327,11 +337,24 @@ func (m *mergedChangeStream) Err() error { return m.err }
 // cannot order events past a sub-stream that ended, so it ends too.
 func (m *mergedChangeStream) Closed() bool { return m.closed }
 
-// Close stops the goroutines and closes every sub-stream.
+// Close stops the goroutines and closes every sub-stream. It waits for the
+// current polls to return, up to maxAwaitTime, so that each sub-stream can
+// kill its cursor, and interrupts them when ctx is done.
 func (m *mergedChangeStream) Close(ctx context.Context) error {
 	m.closeOnce.Do(func() {
-		m.cancel()
-		m.wg.Wait()
+		close(m.stop)
+		stopped := make(chan struct{})
+		go func() {
+			m.wg.Wait()
+			close(stopped)
+		}()
+		select {
+		case <-stopped:
+		case <-ctx.Done():
+			m.cancel()
+			<-stopped
+		}
+		defer m.cancel()
 		var errs []error
 		for _, s := range m.subs {
 			errs = append(errs, s.Close(ctx))

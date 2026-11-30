@@ -39,6 +39,8 @@ type fakeStream struct {
 	err        error
 	closed     bool
 	closeCalls atomic.Int32
+	// waiting is 1 while TryNext blocks for a step.
+	waiting atomic.Int32
 }
 
 func newFakeStream(token bson.Raw) *fakeStream {
@@ -46,6 +48,8 @@ func newFakeStream(token bson.Raw) *fakeStream {
 }
 
 func (f *fakeStream) TryNext(ctx context.Context) bool {
+	f.waiting.Store(1)
+	defer f.waiting.Store(0)
 	select {
 	case s := <-f.steps:
 		switch {
@@ -112,7 +116,13 @@ func newTestMerge(t *testing.T, start bson.Raw, maxPending int, subs ...*fakeStr
 	}
 	m, err := newMergedChangeStream(streams, start, maxPending)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = m.Close(context.Background()) })
+	t.Cleanup(func() {
+		// The fakes block until a step or a cancel, like an idle getMore that
+		// never returns, so stop them at a deadline.
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		_ = m.Close(ctx)
+	})
 	return m
 }
 
@@ -308,15 +318,42 @@ func TestMergedChangeStreamBoundsEventsHeldBack(t *testing.T) {
 	}
 }
 
-func TestMergedChangeStreamCloseClosesSubStreams(t *testing.T) {
+func TestMergedChangeStreamCloseLetsPollsFinish(t *testing.T) {
+	// The driver sends killCursors with the context of a TryNext it
+	// interrupts, so a cancelled poll leaves its cursor on the server. Close
+	// waits for the current poll to return instead.
 	orders := newFakeStream(resumeToken(beforeAll))
 	users := newFakeStream(resumeToken(beforeAll))
 	m := newTestMerge(t, nil, 10, orders, users)
+	require.Eventually(t, func() bool {
+		return orders.waiting.Load() == 1 && users.waiting.Load() == 1
+	}, 5*time.Second, time.Millisecond)
 
-	require.NoError(t, m.Close(t.Context()))
-	require.NoError(t, m.Close(t.Context()))
+	closed := make(chan error, 1)
+	go func() { closed <- m.Close(t.Context()) }()
+	require.Never(t, func() bool { return len(closed) > 0 }, 50*time.Millisecond, time.Millisecond)
+
+	orders.poll("820000000A000000010004")
+	users.poll("820000000A000000010004")
+	require.NoError(t, <-closed)
+	assert.NoError(t, orders.Err())
+	assert.NoError(t, users.Err())
 	assert.Equal(t, int32(1), orders.closeCalls.Load())
 	assert.Equal(t, int32(1), users.closeCalls.Load())
+	require.NoError(t, m.Close(t.Context()))
+	assert.Equal(t, int32(1), orders.closeCalls.Load())
+}
+
+func TestMergedChangeStreamCloseCancelsPollsAtDeadline(t *testing.T) {
+	// The fake's poll returns only when cancelled, so Close returns only if
+	// it cancels the poll at its deadline.
+	orders := newFakeStream(resumeToken(beforeAll))
+	m := newTestMerge(t, nil, 10, orders)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	require.NoError(t, m.Close(ctx))
+	assert.Equal(t, int32(1), orders.closeCalls.Load())
 }
 
 func TestMergePositionOrder(t *testing.T) {
