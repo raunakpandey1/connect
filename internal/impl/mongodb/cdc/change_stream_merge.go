@@ -73,7 +73,8 @@ type mergedChangeStream struct {
 	closed bool
 }
 
-// mergePosition is a resume token and its KeyString, which orders it.
+// mergePosition is a resume token and its KeyString, which orders it. The
+// zero value sorts before every token.
 type mergePosition struct {
 	token     bson.Raw
 	keyString []byte
@@ -123,19 +124,6 @@ func (h *mergeHeap) Pop() any {
 	e := old[len(old)-1]
 	*h = old[:len(old)-1]
 	return e
-}
-
-// compareResumeTokens compares two resume tokens in stream order.
-func compareResumeTokens(a, b bson.Raw) (int, error) {
-	pa, err := newMergePosition(a)
-	if err != nil {
-		return 0, err
-	}
-	pb, err := newMergePosition(b)
-	if err != nil {
-		return 0, err
-	}
-	return bytes.Compare(pa.keyString, pb.keyString), nil
 }
 
 // newMergedChangeStream merges subs, which it owns from now on, and drops
@@ -253,7 +241,13 @@ func (m *mergedChangeStream) next() bool {
 		return false
 	}
 	m.current = m.ready[0]
+	// Clear the slot and drop a drained array, so that the array does not
+	// keep returned events alive.
+	m.ready[0] = mergedEvent{}
 	m.ready = m.ready[1:]
+	if len(m.ready) == 0 {
+		m.ready = nil
+	}
 	<-m.credits[m.current.sub]
 	return true
 }
@@ -275,12 +269,12 @@ func (m *mergedChangeStream) apply(u streamUpdate) bool {
 	switch {
 	case u.event == nil:
 		m.polled[u.sub] = true
-	case !m.start.isZero() && !pos.after(m.start):
+	case !pos.after(m.start):
 		<-m.credits[u.sub]
 	default:
 		heap.Push(&m.pending, mergedEvent{sub: u.sub, pos: pos, raw: u.event})
 	}
-	if m.positions[u.sub].isZero() || pos.after(m.positions[u.sub]) {
+	if pos.after(m.positions[u.sub]) {
 		m.positions[u.sub] = pos
 	}
 	return m.advanceLow()
@@ -299,7 +293,7 @@ func (m *mergedChangeStream) advanceLow() bool {
 			low = p
 		}
 	}
-	if !m.low.isZero() && !low.after(m.low) {
+	if !low.after(m.low) {
 		return false
 	}
 	m.low = low
@@ -311,20 +305,12 @@ func (m *mergedChangeStream) advanceLow() bool {
 
 func (m *mergedChangeStream) Current() bson.Raw { return m.current.raw }
 
-// Decode unmarshals Current into v with nested documents as bson.M, like the
-// input's client, which sets DefaultDocumentM, does for *mongo.ChangeStream.
-func (m *mergedChangeStream) Decode(v any) error {
-	dec := bson.NewDecoder(bson.NewDocumentReader(bytes.NewReader(m.current.raw)))
-	dec.DefaultDocumentM()
-	return dec.Decode(v)
-}
-
 // ResumeToken is the current event's token while ready events remain, as the
 // driver's is inside a batch. Past them it is low, the merged post-batch
 // position, but never before the start or the current event.
 func (m *mergedChangeStream) ResumeToken() bson.Raw {
 	pos := m.start
-	if !m.current.pos.isZero() && m.current.pos.after(pos) {
+	if m.current.pos.after(pos) {
 		pos = m.current.pos
 	}
 	if len(m.ready) == 0 && m.low.after(pos) {

@@ -9,6 +9,7 @@
 package cdc
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"sync/atomic"
@@ -67,7 +68,6 @@ func (f *fakeStream) TryNext(ctx context.Context) bool {
 }
 
 func (f *fakeStream) Current() bson.Raw           { return f.current }
-func (f *fakeStream) Decode(v any) error          { return bson.Unmarshal(f.current, v) }
 func (f *fakeStream) ResumeToken() bson.Raw       { return f.token }
 func (*fakeStream) RemainingBatchLength() int     { return 0 }
 func (f *fakeStream) Err() error                  { return f.err }
@@ -101,6 +101,9 @@ func changeEvent(data, coll string) bson.Raw {
 // time T and I as 4 bytes each, then (for events) the transaction op index
 // and more. Only their byte order matters to the merge.
 
+// beforeAll is a post-batch token before every event in these tests.
+const beforeAll = "820000000500000001"
+
 func newTestMerge(t *testing.T, start bson.Raw, maxPending int, subs ...*fakeStream) *mergedChangeStream {
 	t.Helper()
 	streams := make([]changeStream, len(subs))
@@ -131,8 +134,8 @@ func resumeTokenData(m *mergedChangeStream) string {
 }
 
 func TestMergedChangeStreamOrdersEventsAcrossStreams(t *testing.T) {
-	orders := newFakeStream(resumeToken("820000000500000001"))
-	users := newFakeStream(resumeToken("820000000500000001"))
+	orders := newFakeStream(resumeToken(beforeAll))
+	users := newFakeStream(resumeToken(beforeAll))
 	m := newTestMerge(t, nil, 10, orders, users)
 
 	orders.event("820000000A000000012B0204", "orders")
@@ -147,8 +150,8 @@ func TestMergedChangeStreamOrdersEventsAcrossStreams(t *testing.T) {
 }
 
 func TestMergedChangeStreamHoldsEventsUntilEveryStreamIsPastThem(t *testing.T) {
-	orders := newFakeStream(resumeToken("820000000500000001"))
-	users := newFakeStream(resumeToken("820000000500000001"))
+	orders := newFakeStream(resumeToken(beforeAll))
+	users := newFakeStream(resumeToken(beforeAll))
 	m := newTestMerge(t, nil, 10, orders, users)
 
 	orders.event("8200000014000000012B0204", "orders")
@@ -205,8 +208,8 @@ func TestMergedChangeStreamResumeTokenNeverPrecedesStart(t *testing.T) {
 }
 
 func TestMergedChangeStreamResumeToken(t *testing.T) {
-	orders := newFakeStream(resumeToken("820000000500000001"))
-	users := newFakeStream(resumeToken("820000000500000001"))
+	orders := newFakeStream(resumeToken(beforeAll))
+	users := newFakeStream(resumeToken(beforeAll))
 	m := newTestMerge(t, nil, 10, orders, users)
 
 	orders.event("820000000A000000012B0204", "orders")
@@ -233,8 +236,8 @@ func TestMergedChangeStreamResumeToken(t *testing.T) {
 }
 
 func TestMergedChangeStreamReturnsSubStreamError(t *testing.T) {
-	orders := newFakeStream(resumeToken("820000000500000001"))
-	users := newFakeStream(resumeToken("820000000500000001"))
+	orders := newFakeStream(resumeToken(beforeAll))
+	users := newFakeStream(resumeToken(beforeAll))
 	m := newTestMerge(t, nil, 10, orders, users)
 
 	errBoom := errors.New("boom")
@@ -250,8 +253,8 @@ func TestMergedChangeStreamReturnsSubStreamError(t *testing.T) {
 }
 
 func TestMergedChangeStreamReportsServerSideClose(t *testing.T) {
-	orders := newFakeStream(resumeToken("820000000500000001"))
-	users := newFakeStream(resumeToken("820000000500000001"))
+	orders := newFakeStream(resumeToken(beforeAll))
+	users := newFakeStream(resumeToken(beforeAll))
 	m := newTestMerge(t, nil, 10, orders, users)
 
 	users.steps <- fakeStep{closed: true}
@@ -265,7 +268,7 @@ func TestMergedChangeStreamReportsServerSideClose(t *testing.T) {
 }
 
 func TestMergedChangeStreamTryNextEndsWithContext(t *testing.T) {
-	orders := newFakeStream(resumeToken("820000000500000001"))
+	orders := newFakeStream(resumeToken(beforeAll))
 	m := newTestMerge(t, nil, 10, orders)
 
 	ctx, cancel := context.WithCancel(t.Context())
@@ -302,8 +305,8 @@ func TestMergedChangeStreamBoundsEventsHeldBack(t *testing.T) {
 }
 
 func TestMergedChangeStreamCloseClosesSubStreams(t *testing.T) {
-	orders := newFakeStream(resumeToken("820000000500000001"))
-	users := newFakeStream(resumeToken("820000000500000001"))
+	orders := newFakeStream(resumeToken(beforeAll))
+	users := newFakeStream(resumeToken(beforeAll))
 	m := newTestMerge(t, nil, 10, orders, users)
 
 	require.NoError(t, m.Close(t.Context()))
@@ -312,7 +315,7 @@ func TestMergedChangeStreamCloseClosesSubStreams(t *testing.T) {
 	assert.Equal(t, int32(1), users.closeCalls.Load())
 }
 
-func TestCompareResumeTokens(t *testing.T) {
+func TestMergePositionOrder(t *testing.T) {
 	tests := []struct {
 		name string
 		a    bson.Raw
@@ -346,24 +349,11 @@ func TestCompareResumeTokens(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := compareResumeTokens(tc.a, tc.b)
+			a, err := newMergePosition(tc.a)
 			require.NoError(t, err)
-			assert.Equal(t, tc.want, got)
+			b, err := newMergePosition(tc.b)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, bytes.Compare(a.keyString, b.keyString))
 		})
 	}
-}
-
-func TestMergedChangeStreamDecodesNestedDocumentsAsMaps(t *testing.T) {
-	// The input reads ns and fullDocument as bson.M, which its client gets
-	// from DefaultDocumentM.
-	orders := newFakeStream(resumeToken("820000000500000001"))
-	m := newTestMerge(t, nil, 10, orders)
-
-	orders.event("820000000A000000012B0204", "orders")
-	orders.poll("8200000014000000010004")
-	nextEvent(t, m)
-
-	var event bson.M
-	require.NoError(t, m.Decode(&event))
-	assert.Equal(t, bson.M{"coll": "orders"}, event["ns"])
 }
