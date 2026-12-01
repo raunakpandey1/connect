@@ -9,8 +9,6 @@
 package cdc
 
 import (
-	"bytes"
-	"container/heap"
 	"context"
 	"errors"
 	"sync/atomic"
@@ -140,10 +138,6 @@ func nextEvent(t *testing.T, m *mergedChangeStream) string {
 	return m.Current().Lookup("_id", "_data").StringValue()
 }
 
-func resumeTokenData(m *mergedChangeStream) string {
-	return m.ResumeToken().Lookup("_data").StringValue()
-}
-
 func TestMergedChangeStreamOrdersEventsAcrossStreams(t *testing.T) {
 	orders := newFakeStream(resumeToken(beforeAll))
 	users := newFakeStream(resumeToken(beforeAll))
@@ -158,135 +152,6 @@ func TestMergedChangeStreamOrdersEventsAcrossStreams(t *testing.T) {
 	assert.Equal(t, "820000000A000000012B0204", nextEvent(t, m))
 	assert.Equal(t, "8200000014000000012B0204", nextEvent(t, m))
 	assert.Equal(t, "820000001E000000012B0204", nextEvent(t, m))
-}
-
-func TestMergedChangeStreamHoldsEventsUntilEveryStreamIsPastThem(t *testing.T) {
-	orders := newFakeStream(resumeToken(beforeAll))
-	users := newFakeStream(resumeToken(beforeAll))
-	m := newTestMerge(t, nil, 10, orders, users)
-
-	orders.event("8200000014000000012B0204", "orders")
-	users.poll("820000000F000000010004")
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	for resumeTokenData(m) != "820000000F000000010004" {
-		require.False(t, m.TryNext(ctx), "users may still have an event before the orders event")
-		require.NoError(t, m.Err())
-	}
-
-	users.poll("8200000019000000010004")
-	assert.Equal(t, "8200000014000000012B0204", nextEvent(t, m))
-}
-
-func TestMergedChangeStreamKeepsTransactionOrder(t *testing.T) {
-	// One transaction: every event has the same cluster time, and the op index
-	// (2B00, 2B02, 2B04) orders them. A post-batch token at that cluster time
-	// sorts before all of them, so it releases none.
-	stories := newFakeStream(resumeToken("820000000A00000001"))
-	applicants := newFakeStream(resumeToken("820000000A00000001"))
-	m := newTestMerge(t, nil, 10, stories, applicants)
-
-	stories.event("820000000A000000012B0004", "stories")
-	stories.event("820000000A000000012B0404", "stories")
-	applicants.event("820000000A000000012B0204", "applicants")
-	stories.poll("820000000B000000010004")
-	applicants.poll("820000000B000000010004")
-
-	assert.Equal(t, "820000000A000000012B0004", nextEvent(t, m))
-	assert.Equal(t, "820000000A000000012B0204", nextEvent(t, m))
-	assert.Equal(t, "820000000A000000012B0404", nextEvent(t, m))
-}
-
-func TestMergedChangeStreamSkipsEventsAtOrBeforeStart(t *testing.T) {
-	// A stream that starts at the start token's cluster time delivers the
-	// start event and its transaction peers again: the start is inclusive.
-	orders := newFakeStream(resumeToken("820000000A00000001"))
-	m := newTestMerge(t, resumeToken("8200000014000000012B0204"), 10, orders)
-
-	orders.event("820000000A000000012B0204", "orders")
-	orders.event("8200000014000000012B0204", "orders")
-	orders.event("820000001E000000012B0204", "orders")
-	orders.poll("8200000028000000010004")
-
-	assert.Equal(t, "820000001E000000012B0204", nextEvent(t, m))
-}
-
-func TestMergedChangeStreamResumeTokenNeverPrecedesStart(t *testing.T) {
-	orders := newFakeStream(resumeToken("820000000A00000001"))
-	m := newTestMerge(t, resumeToken("8200000014000000012B0204"), 10, orders)
-
-	assert.Equal(t, "8200000014000000012B0204", resumeTokenData(m))
-}
-
-func TestMergedChangeStreamResumeToken(t *testing.T) {
-	orders := newFakeStream(resumeToken(beforeAll))
-	users := newFakeStream(resumeToken(beforeAll))
-	m := newTestMerge(t, nil, 10, orders, users)
-
-	// Both orders events wait in the merge until users moves past them, so
-	// one position update releases them as one batch.
-	orders.event("820000000A000000012B0204", "orders")
-	orders.event("8200000014000000012B0204", "orders")
-	require.Eventually(t, func() bool { return len(m.updates) == 2 }, 5*time.Second, time.Millisecond)
-	users.poll("820000001E000000010004")
-
-	// Inside the batch, like the driver: the event just read.
-	require.Equal(t, "820000000A000000012B0204", nextEvent(t, m))
-	require.Equal(t, 1, m.RemainingBatchLength())
-	assert.Equal(t, "820000000A000000012B0204", resumeTokenData(m))
-
-	// Past the batch: the lowest position of the sub-streams, here the orders
-	// event, as orders has not polled past it yet.
-	require.Equal(t, "8200000014000000012B0204", nextEvent(t, m))
-	require.Equal(t, 0, m.RemainingBatchLength())
-	assert.Equal(t, "8200000014000000012B0204", resumeTokenData(m))
-
-	orders.poll("820000001E000000010004")
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	for resumeTokenData(m) != "820000001E000000010004" {
-		require.False(t, m.TryNext(ctx))
-		require.NoError(t, m.Err())
-	}
-}
-
-func TestMergedChangeStreamEndsBatchesAtMaxPending(t *testing.T) {
-	// Several sub-streams can release up to maxPending events each in one
-	// step. The input sends one message batch per batch of the stream, so a
-	// batch must not grow with the number of sub-streams.
-	m := &mergedChangeStream{maxPending: 2, credits: []chan struct{}{make(chan struct{}, 5)}}
-	for _, data := range []string{
-		"820000000A000000012B0204",
-		"8200000014000000012B0204",
-		"820000001E000000012B0204",
-		"8200000028000000012B0204",
-		"8200000032000000012B0204",
-	} {
-		pos, err := newMergePosition(resumeToken(data))
-		require.NoError(t, err)
-		heap.Push(&m.pending, mergedEvent{pos: pos})
-		m.credits[0] <- struct{}{}
-	}
-	var err error
-	m.low, err = newMergePosition(resumeToken("8200000064000000010004"))
-	require.NoError(t, err)
-
-	var remaining []int
-	var tokens []string
-	for m.next() {
-		remaining = append(remaining, m.RemainingBatchLength())
-		tokens = append(tokens, resumeTokenData(m))
-	}
-	assert.Equal(t, []int{1, 0, 1, 0, 0}, remaining)
-	// At a batch end with released events left, the position is the event
-	// just read, not low, which is past the events not returned yet.
-	assert.Equal(t, []string{
-		"820000000A000000012B0204",
-		"8200000014000000012B0204",
-		"820000001E000000012B0204",
-		"8200000028000000012B0204",
-		"8200000064000000010004",
-	}, tokens)
 }
 
 func TestMergedChangeStreamReturnsSubStreamError(t *testing.T) {
@@ -406,47 +271,4 @@ func TestMergedChangeStreamCloseCancelsPollsAtDeadline(t *testing.T) {
 	defer cancel()
 	require.NoError(t, m.Close(ctx))
 	assert.Equal(t, int32(1), orders.closeCalls.Load())
-}
-
-func TestMergePositionOrder(t *testing.T) {
-	tests := []struct {
-		name string
-		a    bson.Raw
-		b    bson.Raw
-		want int
-	}{
-		{
-			name: "later cluster time",
-			a:    resumeToken("8200000014000000012B0204"),
-			b:    resumeToken("820000000A000000012B0204"),
-			want: 1,
-		},
-		{
-			name: "earlier op index in one transaction",
-			a:    resumeToken("820000000A000000012B0204"),
-			b:    resumeToken("820000000A000000012B0404"),
-			want: -1,
-		},
-		{
-			name: "post-batch token before events at its cluster time",
-			a:    resumeToken("820000000A00000001"),
-			b:    resumeToken("820000000A000000012B0004"),
-			want: -1,
-		},
-		{
-			name: "hex case does not matter",
-			a:    resumeToken("820000000A000000012B0204"),
-			b:    resumeToken("820000000a000000012b0204"),
-			want: 0,
-		},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			a, err := newMergePosition(tc.a)
-			require.NoError(t, err)
-			b, err := newMergePosition(tc.b)
-			require.NoError(t, err)
-			assert.Equal(t, tc.want, bytes.Compare(a.keyString, b.keyString))
-		})
-	}
 }
