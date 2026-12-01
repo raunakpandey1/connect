@@ -318,6 +318,18 @@ func TestMergedChangeStreamBoundsEventsHeldBack(t *testing.T) {
 	}
 }
 
+func TestMergedChangeStreamReturnsEventsWithMaxPendingZero(t *testing.T) {
+	// read_batch_size sets maxPending, and nothing stops a user from setting
+	// it to 0.
+	orders := newFakeStream(resumeToken(beforeAll))
+	m := newTestMerge(t, nil, 0, orders)
+
+	orders.event("820000000A000000012B0204", "orders")
+	orders.poll("8200000028000000010004")
+
+	assert.Equal(t, "820000000A000000012B0204", nextEvent(t, m))
+}
+
 func TestMergedChangeStreamCloseLetsPollsFinish(t *testing.T) {
 	// The driver sends killCursors with the context of a TryNext it
 	// interrupts, so a cancelled poll leaves its cursor on the server. Close

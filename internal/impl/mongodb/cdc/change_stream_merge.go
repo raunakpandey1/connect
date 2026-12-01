@@ -158,7 +158,9 @@ func newMergedChangeStream(subs []changeStream, start bson.Raw, maxPending int) 
 			}
 			m.positions[i] = pos
 		}
-		m.credits[i] = make(chan struct{}, maxPending)
+		// At least 1: a poll takes a credit before it hands an event over, so
+		// with none it would block on its first event.
+		m.credits[i] = make(chan struct{}, max(maxPending, 1))
 	}
 	m.advanceLow()
 
