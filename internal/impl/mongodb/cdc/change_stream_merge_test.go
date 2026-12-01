@@ -10,6 +10,7 @@ package cdc
 
 import (
 	"bytes"
+	"container/heap"
 	"context"
 	"errors"
 	"sync/atomic"
@@ -247,6 +248,45 @@ func TestMergedChangeStreamResumeToken(t *testing.T) {
 		require.False(t, m.TryNext(ctx))
 		require.NoError(t, m.Err())
 	}
+}
+
+func TestMergedChangeStreamEndsBatchesAtMaxPending(t *testing.T) {
+	// Several sub-streams can release up to maxPending events each in one
+	// step. The input sends one message batch per batch of the stream, so a
+	// batch must not grow with the number of sub-streams.
+	m := &mergedChangeStream{maxPending: 2, credits: []chan struct{}{make(chan struct{}, 5)}}
+	for _, data := range []string{
+		"820000000A000000012B0204",
+		"8200000014000000012B0204",
+		"820000001E000000012B0204",
+		"8200000028000000012B0204",
+		"8200000032000000012B0204",
+	} {
+		pos, err := newMergePosition(resumeToken(data))
+		require.NoError(t, err)
+		heap.Push(&m.pending, mergedEvent{pos: pos})
+		m.credits[0] <- struct{}{}
+	}
+	var err error
+	m.low, err = newMergePosition(resumeToken("8200000064000000010004"))
+	require.NoError(t, err)
+
+	var remaining []int
+	var tokens []string
+	for m.next() {
+		remaining = append(remaining, m.RemainingBatchLength())
+		tokens = append(tokens, resumeTokenData(m))
+	}
+	assert.Equal(t, []int{1, 0, 1, 0, 0}, remaining)
+	// At a batch end with released events left, the position is the event
+	// just read, not low, which is past the events not returned yet.
+	assert.Equal(t, []string{
+		"820000000A000000012B0204",
+		"8200000014000000012B0204",
+		"820000001E000000012B0204",
+		"8200000028000000012B0204",
+		"8200000064000000010004",
+	}, tokens)
 }
 
 func TestMergedChangeStreamReturnsSubStreamError(t *testing.T) {

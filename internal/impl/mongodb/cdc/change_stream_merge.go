@@ -45,6 +45,9 @@ type mergedChangeStream struct {
 	// the merge back. The sub-stream that holds the merge back has no event
 	// in the merge, so it never waits for a credit.
 	credits []chan struct{}
+	// maxPending is the capacity of each credits channel, and the most events
+	// one batch of the merge holds.
+	maxPending int
 	// stop ends the goroutines after their current poll. cancel also
 	// interrupts the poll, which Close does only at its deadline: the driver
 	// then sends killCursors with the cancelled context, so the cursor stays
@@ -62,12 +65,14 @@ type mergedChangeStream struct {
 	// positions[i] is the position sub-stream i is through: its last event or
 	// post-batch resume token. Zero until the sub-stream reports one.
 	positions []mergePosition
-	// low is the lowest of positions: every event at or before it has been
-	// moved to ready, and no sub-stream can still return one.
+	// low is the lowest of positions: no sub-stream can still return an event
+	// at or before it, so the pending events at or before it are released.
 	low     mergePosition
 	pending mergeHeap
-	// ready holds the events at or before low, in order, that TryNext has not
-	// returned yet.
+	// ready is the current batch: up to maxPending released events, in
+	// order, that TryNext has not returned yet. next takes the next batch from
+	// pending once it is empty, so a batch does not grow with the number of
+	// sub-streams that release events at once.
 	ready   []mergedEvent
 	current mergedEvent
 	// polled records the sub-streams with an empty poll since TryNext last
@@ -137,11 +142,12 @@ func (h *mergeHeap) Pop() any {
 // Close closes them. On error the caller still owns them.
 func newMergedChangeStream(subs []changeStream, start bson.Raw, maxPending int) (*mergedChangeStream, error) {
 	m := &mergedChangeStream{
-		subs:      subs,
-		updates:   make(chan streamUpdate, len(subs)),
-		credits:   make([]chan struct{}, len(subs)),
-		positions: make([]mergePosition, len(subs)),
-		polled:    make([]bool, len(subs)),
+		subs:       subs,
+		updates:    make(chan streamUpdate, len(subs)),
+		maxPending: max(maxPending, 1),
+		credits:    make([]chan struct{}, len(subs)),
+		positions:  make([]mergePosition, len(subs)),
+		polled:     make([]bool, len(subs)),
 	}
 	if start != nil {
 		var err error
@@ -160,7 +166,7 @@ func newMergedChangeStream(subs []changeStream, start bson.Raw, maxPending int) 
 		}
 		// At least 1: a poll takes a credit before it hands an event over, so
 		// with none it would block on its first event.
-		m.credits[i] = make(chan struct{}, max(maxPending, 1))
+		m.credits[i] = make(chan struct{}, m.maxPending)
 	}
 	m.advanceLow()
 
@@ -248,10 +254,15 @@ func (m *mergedChangeStream) TryNext(ctx context.Context) bool {
 	}
 }
 
-// next makes the first ready event Current, if any.
+// next makes the next released event Current, if any.
 func (m *mergedChangeStream) next() bool {
 	if len(m.ready) == 0 {
-		return false
+		for len(m.ready) < m.maxPending && m.released() {
+			m.ready = append(m.ready, heap.Pop(&m.pending).(mergedEvent))
+		}
+		if len(m.ready) == 0 {
+			return false
+		}
 	}
 	m.current = m.ready[0]
 	// Clear the slot and drop a drained array, so that the array does not
@@ -293,8 +304,8 @@ func (m *mergedChangeStream) apply(u streamUpdate) bool {
 	return m.advanceLow()
 }
 
-// advanceLow moves low to the lowest sub-stream position and the events at
-// or before it to ready. It reports whether low moved.
+// advanceLow moves low to the lowest sub-stream position, which releases the
+// pending events at or before it. It reports whether low moved.
 func (m *mergedChangeStream) advanceLow() bool {
 	var low mergePosition
 	for _, p := range m.positions {
@@ -310,23 +321,25 @@ func (m *mergedChangeStream) advanceLow() bool {
 		return false
 	}
 	m.low = low
-	for m.pending.Len() > 0 && !m.pending[0].pos.after(low) {
-		m.ready = append(m.ready, heap.Pop(&m.pending).(mergedEvent))
-	}
 	return true
+}
+
+// released reports whether a pending event is at or before low.
+func (m *mergedChangeStream) released() bool {
+	return m.pending.Len() > 0 && !m.pending[0].pos.after(m.low)
 }
 
 func (m *mergedChangeStream) Current() bson.Raw { return m.current.raw }
 
-// ResumeToken is the current event's token while ready events remain, as the
-// driver's is inside a batch. Past them it is low, the merged post-batch
+// ResumeToken is the current event's token while released events remain, as
+// the driver's is inside a batch. Past them it is low, the merged post-batch
 // position, but never before the start or the current event.
 func (m *mergedChangeStream) ResumeToken() bson.Raw {
 	pos := m.start
 	if m.current.pos.after(pos) {
 		pos = m.current.pos
 	}
-	if len(m.ready) == 0 && m.low.after(pos) {
+	if len(m.ready) == 0 && !m.released() && m.low.after(pos) {
 		pos = m.low
 	}
 	return pos.token
