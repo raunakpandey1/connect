@@ -131,9 +131,10 @@ func (h *mergeHeap) Pop() any {
 	return e
 }
 
-// newMergedChangeStream merges subs, which it owns from now on, and drops
-// their events at or before start. start is nil on a first start. maxPending
-// is the number of events a sub-stream may buffer in the merge.
+// newMergedChangeStream merges subs and drops their events at or before
+// start. start is nil on a first start. maxPending is the number of events a
+// sub-stream may buffer in the merge. On success the merge owns subs, and its
+// Close closes them. On error the caller still owns them.
 func newMergedChangeStream(subs []changeStream, start bson.Raw, maxPending int) (*mergedChangeStream, error) {
 	m := &mergedChangeStream{
 		subs:      subs,
@@ -145,7 +146,7 @@ func newMergedChangeStream(subs []changeStream, start bson.Raw, maxPending int) 
 	if start != nil {
 		var err error
 		if m.start, err = newMergePosition(slices.Clone(start)); err != nil {
-			return nil, fmt.Errorf("start position: %w", err)
+			return nil, fmt.Errorf("parsing start position: %w", err)
 		}
 	}
 	for i, s := range subs {
@@ -153,7 +154,7 @@ func newMergedChangeStream(subs []changeStream, start bson.Raw, maxPending int) 
 		if token := s.ResumeToken(); token != nil {
 			pos, err := newMergePosition(slices.Clone(token))
 			if err != nil {
-				return nil, fmt.Errorf("change stream %d position: %w", i, err)
+				return nil, fmt.Errorf("parsing change stream %d position: %w", i, err)
 			}
 			m.positions[i] = pos
 		}
@@ -266,14 +267,14 @@ func (m *mergedChangeStream) next() bool {
 func (m *mergedChangeStream) apply(u streamUpdate) bool {
 	if u.closed {
 		if u.err != nil {
-			m.err = fmt.Errorf("change stream %d: %w", u.sub, u.err)
+			m.err = fmt.Errorf("reading change stream %d: %w", u.sub, u.err)
 		}
 		m.closed = true
 		return false
 	}
 	pos, err := newMergePosition(u.token)
 	if err != nil {
-		m.err = fmt.Errorf("change stream %d position: %w", u.sub, err)
+		m.err = fmt.Errorf("parsing change stream %d position: %w", u.sub, err)
 		return false
 	}
 	switch {
