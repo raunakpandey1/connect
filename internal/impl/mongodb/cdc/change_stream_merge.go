@@ -15,6 +15,7 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/Jeffail/shutdown"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
@@ -49,13 +50,12 @@ type mergedChangeStream struct {
 	err    error
 	closed bool
 
-	// stop ends the goroutines after their current poll. cancel also
+	// shutSig stops the goroutines, and reports when they all returned. A
+	// soft stop ends them after their current poll. A hard stop also
 	// interrupts the poll, which Close does only at its deadline: the driver
 	// then sends killCursors with the cancelled context, so the cursor stays
 	// on the server until it times out.
-	stop      chan struct{}
-	cancel    context.CancelFunc
-	wg        sync.WaitGroup
+	shutSig   *shutdown.Signaller
 	closeOnce sync.Once
 	closeErr  error
 }
@@ -100,21 +100,25 @@ func newMergedChangeStream(subs []changeStream, start bson.Raw, maxPending int) 
 		m.credits[i] = make(chan struct{}, maxPending)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	m.stop, m.cancel = make(chan struct{}), cancel
+	m.shutSig = shutdown.NewSignaller()
+	// The hard stop that Close always triggers ends this context.
+	ctx, _ := m.shutSig.HardStopCtx(context.Background())
+	var wg sync.WaitGroup
 	for i := range subs {
-		m.wg.Add(1)
-		go m.poll(ctx, i)
+		wg.Go(func() { m.poll(ctx, i) })
 	}
+	go func() {
+		wg.Wait()
+		m.shutSig.TriggerHasStopped()
+	}()
 	return m, nil
 }
 
 func (m *mergedChangeStream) poll(ctx context.Context, i int) {
-	defer m.wg.Done()
 	s := m.subs[i]
 	for {
 		select {
-		case <-m.stop:
+		case <-m.shutSig.SoftStopChan():
 			return
 		default:
 		}
@@ -129,7 +133,7 @@ func (m *mergedChangeStream) poll(ctx context.Context, i int) {
 			}
 			select {
 			case m.credits[i] <- struct{}{}:
-			case <-m.stop:
+			case <-m.shutSig.SoftStopChan():
 				return
 			}
 			u = streamUpdate{sub: i, event: raw, token: token}
@@ -140,7 +144,7 @@ func (m *mergedChangeStream) poll(ctx context.Context, i int) {
 		}
 		select {
 		case m.updates <- u:
-		case <-m.stop:
+		case <-m.shutSig.SoftStopChan():
 			return
 		}
 		if u.closed {
@@ -237,19 +241,15 @@ func (m *mergedChangeStream) Closed() bool { return m.closed }
 // kill its cursor, and interrupts them when ctx is done.
 func (m *mergedChangeStream) Close(ctx context.Context) error {
 	m.closeOnce.Do(func() {
-		close(m.stop)
-		stopped := make(chan struct{})
-		go func() {
-			m.wg.Wait()
-			close(stopped)
-		}()
+		m.shutSig.TriggerSoftStop()
 		select {
-		case <-stopped:
+		case <-m.shutSig.HasStoppedChan():
 		case <-ctx.Done():
-			m.cancel()
-			<-stopped
+			m.shutSig.TriggerHardStop()
+			<-m.shutSig.HasStoppedChan()
 		}
-		defer m.cancel()
+		// Ends the context of the polls, which have all returned.
+		m.shutSig.TriggerHardStop()
 		var errs []error
 		for _, s := range m.subs {
 			errs = append(errs, s.Close(ctx))
